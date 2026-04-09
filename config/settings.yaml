@@ -1,0 +1,37 @@
+# 프로젝트 전역 설정
+project:
+  name: "Marineford Collector - 유희왕 메타 분석기"
+  game_type: "yugioh"
+
+# 데이터베이스 설정
+database:
+  type: "sqlite"
+  path: "data/marineford.db"
+
+# 크롤러 설정
+crawler:
+  # 요청 간 대기 시간 (초) - 차단 방지
+  min_delay: 3
+  max_delay: 7
+  # 계정당 최대 수집 트윗 수
+  max_tweets_per_account: 20
+  # 브라우저 설정
+  headless: true
+  # 타임아웃 (밀리초)
+  timeout: 30000
+
+# 파서 설정
+parser:
+  # fuzzy matching 최소 유사도 (0~100)
+  fuzzy_threshold: 75
+  # 대회 관련 키워드 (이 키워드가 포함된 트윗만 파싱)
+  tournament_keywords:
+    - "대회"
+    - "우승"
+    - "결과"
+    - "입상"
+    - "토너먼트"
+    - "tournament"
+    - "1위"
+    - "준우승"
+    - "BEST"

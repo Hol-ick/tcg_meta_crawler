@@ -1,0 +1,32 @@
+# Crawl target Yu-Gi-Oh shop X (Twitter) accounts
+# Priority target: Marineford TCG (@Marineford_TCG)
+# Other shops kept active for broader meta coverage.
+# Set is_active: false to exclude from automatic crawling.
+
+shops:
+  # ── Primary target ──────────────────────────────
+  - name: "Marineford TCG"
+    x_handle: "Marineford_TCG"
+    region: "Japan"
+    game_type: "yugioh"
+    is_active: true
+    notes: "Primary crawl target. Single visit per session strategy."
+
+  # ── Secondary targets (multi-shop meta coverage) ──
+  - name: "카드캐슬"
+    x_handle: "card_castle_ygo"
+    region: "서울"
+    game_type: "yugioh"
+    is_active: false
+
+  - name: "듀얼존"
+    x_handle: "duelzone_official"
+    region: "부산"
+    game_type: "yugioh"
+    is_active: false
+
+  - name: "홀리카드샵"
+    x_handle: "holy_cardshop"
+    region: "대전"
+    game_type: "yugioh"
+    is_active: false

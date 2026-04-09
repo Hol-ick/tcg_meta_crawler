@@ -1,0 +1,86 @@
+# 유희왕 덱 이름 정규화 사전 (canonical_name → aliases)
+# canonical_name: 공식/대표 명칭
+# aliases: 트윗에서 발견될 수 있는 모든 변형 표기
+
+decks:
+  스네이크아이:
+    aliases:
+      - "뱀눈"
+      - "Snake Eye"
+      - "Snake-Eye"
+      - "스네아이"
+      - "SE"
+      - "스눈"
+      - "snake eye"
+
+  염왕:
+    aliases:
+      - "염왕 스네이크아이"
+      - "염왕SE"
+      - "염왕스네이크아이"
+      - "Fireking SE"
+      - "Fire King Snake Eye"
+      - "FK SE"
+      - "염왕 뱀눈"
+      - "파이어킹"
+      - "파이어킹 스네이크아이"
+
+  천배룡:
+    aliases:
+      - "센추리온"
+      - "Centurion"
+      - "천배"
+      - "센츄리온"
+
+  순성:
+    aliases:
+      - "유벨"
+      - "Yubel"
+      - "순성 유벨"
+      - "순성유벨"
+
+  라비유엘:
+    aliases:
+      - "라비유엘 데몬"
+      - "Labyulel"
+      - "라비"
+
+  데모니스 장:
+    aliases:
+      - "데모장"
+      - "데모니스장"
+      - "Demonith"
+
+  티어라멘츠:
+    aliases:
+      - "티아라"
+      - "Tearalaments"
+      - "Tearlaments"
+      - "티어라"
+
+  라이트스원:
+    aliases:
+      - "라스"
+      - "Lightsworn"
+      - "라이스"
+
+  R-ACE:
+    aliases:
+      - "레스큐에이스"
+      - "R에이스"
+      - "RACE"
+      - "Rescue-ACE"
+      - "레스큐 에이스"
+
+  청안:
+    aliases:
+      - "블루아이즈"
+      - "Blue-Eyes"
+      - "Blue Eyes"
+      - "청눈"
+
+  키메라:
+    aliases:
+      - "Chimera"
+      - "키메라테크"
+      - "Chimaera"

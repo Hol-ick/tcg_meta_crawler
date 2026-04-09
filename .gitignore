@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+
+# Database
+data/
+*.db
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Streamlit
+.streamlit/
+
+# Build artifacts
+build/
+dist/
+*.spec
+# *.exe  -- Marineford_Collector.exe is tracked for distribution
+
+# Output
+output/
+analysis/
+error_log.txt

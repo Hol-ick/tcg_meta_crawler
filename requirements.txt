@@ -1,0 +1,27 @@
+# Marineford Collector - YuGiOh Meta Analyzer (CLI pipeline)
+# Python 3.11+
+# Install: pip install -r requirements.txt
+# After first install: playwright install chromium
+
+# Web crawling (also run: playwright install chromium)
+playwright==1.49.1
+
+# LLM-based tweet parsing (optional - set OPENAI_API_KEY to enable)
+openai>=1.0.0
+
+# Config file loading (shops.yaml, deck_aliases.yaml)
+pyyaml==6.0.2
+
+# Fuzzy deck name matching
+rapidfuzz==3.11.0
+
+# --- analyzer.py dependencies (offline meta report generation) ---
+pandas>=2.0.0
+openpyxl>=3.1.0     # Excel export engine for pandas ExcelWriter
+matplotlib>=3.7.0   # chart generation (pie + bar)
+seaborn>=0.12.0     # color palettes and chart aesthetics
+
+# --- dashboard/app.py dependencies (start.bat Streamlit dashboard) ---
+streamlit>=1.30.0
+plotly>=5.0.0
+sqlalchemy>=2.0.0
