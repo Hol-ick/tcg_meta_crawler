@@ -53,6 +53,30 @@ _GAME_NORM: dict[str, str] = {
     "드래곤볼카드게임":  "드래곤볼카드게임",
     # 니벨아레나
     "니벨아레나":        "니벨아레나",
+    "nivelarena":        "니벨아레나",
+    # 섀도우버스 이볼브
+    "섀도우버스이볼브":  "섀도우버스이볼브",
+    "섀도우버스":        "섀도우버스이볼브",
+    "shadowverse":       "섀도우버스이볼브",
+    # 건담 카드게임
+    "건담카드게임":      "건담카드게임",
+    "GUNDAMCARDGAME":    "건담카드게임",
+    # 홀로라이브 OCG
+    "홀로라이브OCG":     "홀로라이브OCG",
+    "홀로라이브카드게임": "홀로라이브OCG",
+    "hololiveOCG":       "홀로라이브OCG",
+    # 울트라맨 카드게임
+    "울트라맨카드게임":  "울트라맨카드게임",
+    "울트라맨":          "울트라맨카드게임",
+    # 그랜드 아카이브
+    "그랜드아카이브":    "그랜드아카이브",
+    "GrandArchive":      "그랜드아카이브",
+    # 코난 카드게임
+    "코난카드게임":      "코난카드게임",
+    "コナンカード":      "코난카드게임",
+    # 리프트바운드
+    "리프트바운드":      "리프트바운드",
+    "Riftbound":         "리프트바운드",
 }
 
 # \w 은 Python 3에서 유니코드 단어 문자(한글·한자 포함)를 기본 포함
@@ -132,6 +156,21 @@ _TEXT_KEYWORDS: list[tuple[str, str]] = [
     # ── MTG ────────────────────────────────────────────────────────────────
     ("MTG",        "MTG"),
     ("Magic",      "MTG"),
+    # ── 신규·확장 종목 ─────────────────────────────────────────────────────
+    ("섀도우버스",     "섀도우버스이볼브"),
+    ("건담 카드게임",  "건담카드게임"),
+    ("건담카드게임",   "건담카드게임"),
+    ("GUNDAM CARD GAME", "건담카드게임"),
+    ("홀로라이브",     "홀로라이브OCG"),
+    ("울트라맨",       "울트라맨카드게임"),
+    ("그랜드아카이브", "그랜드아카이브"),
+    ("그랜드 아카이브", "그랜드아카이브"),
+    ("Grand Archive",  "그랜드아카이브"),
+    ("코난카드",       "코난카드게임"),
+    ("코난 카드",      "코난카드게임"),
+    ("コナンカード",   "코난카드게임"),
+    ("리프트바운드",   "리프트바운드"),
+    ("Riftbound",      "리프트바운드"),
 ]
 
 
@@ -266,6 +305,18 @@ class TweetParser:
         re.MULTILINE | re.UNICODE,
     )
 
+    # ── Priority 0.5: 순위 필수 + 일반 텍스트 플레이어 + '님의' + 브래킷 덱 ──
+    # 예: 우승 · Sora_oto 님의 《황 라미 단》 / 우승 · 허강 님의 《녹 미호크》
+    # 행 시작과 순위 토큰을 필수로 요구해 일반 소개 문구 오탐을 차단한다.
+    PLAIN_PLAYER_BRACKET_DECK_PAT = re.compile(
+        r"^[ \t]*(?:[▶▷►•\-*🏆🎉]+[ \t]*)?"
+        + _RANK_RAW +
+        r"[ \t]*[.:·\-]?[ \t]*"
+        r"(?P<player>[^\n【《『「】》』」·:]{1,25}?)[ \t]*님의[ \t]*"
+        r"[《『「](?P<deck>[^》』」\n]{1,40})[》』」]",
+        re.MULTILINE | re.UNICODE,
+    )
+
     # ── Priority 1: 브래킷 플레이어 + 일반 텍스트 덱 ───────────
     # 1위 【홍길동】 - 스네이크아이
     # 순위 필수
@@ -322,10 +373,14 @@ class TweetParser:
     ]
 
     # ── 헬퍼: 중복 방지·정제 후 results 에 추가 ─────────────────
-    @staticmethod
-    def _clean_deck(raw: str) -> str:
-        """덱 이름 앞뒤 특수문자 제거 및 공백 정규화"""
-        cleaned = re.sub(r"^[\s\-:–—·]+|[\s\-:–—·]+$", "", raw)
+    # 덱 구별 기호(★☆♥♦♣♠ 등)는 보존하고 트로피·축하 등 장식 이모지만 제거한다.
+    _EMOJI_PAT = re.compile(r"[\U0001F300-\U0001FAFF\uFE0F\u200D]")
+
+    @classmethod
+    def _clean_deck(cls, raw: str) -> str:
+        """덱 이름 앞뒤 특수문자·장식 이모지 제거 및 공백 정규화"""
+        cleaned = cls._EMOJI_PAT.sub("", raw or "")
+        cleaned = re.sub(r"^[\s\-:–—·]+|[\s\-:–—·]+$", "", cleaned)
         return re.sub(r"\s+", " ", cleaned).strip()
 
     def _collect(
@@ -402,15 +457,16 @@ class TweetParser:
         results: list[ParsedResult] = []
         seen: set[str] = set()
 
-        # ── 2-패스: 부(部) 경계 오프셋 → 참가 인원수 목록 ──
-        # 1패스: (16인), (12명) 패턴의 텍스트 내 위치와 숫자를 수집.
-        # 2패스: 각 result match의 .start() 위치를 직전 경계와 비교해 count를 할당.
-        # 순차 라인 스캔과 달리, 선언이 result보다 앞에만 있으면 정확히 동작하고
-        # 역순 순서(선언이 result 뒤에 오는 엣지 케이스)는 None으로 안전하게 처리.
+        # ── 2-패스: 부(部) 경계 및 '참가 인원: N명' 오프셋 → 참가 인원수 목록 ──
+        # 결과보다 앞에 선언된 인원수만 정방향으로 배정한다(뒤에 나온 타 대회 인원 역배정 금지).
         boundaries: list[tuple[int, int]] = [
             (m.start(), int(m.group(1)))
             for m in self.SECTION_COUNT_PAT.finditer(text)
         ]
+        for pat in self.PARTICIPANT_PATTERNS:
+            for m in pat.finditer(text):
+                boundaries.append((m.start(), int(m.group(1))))
+        boundaries.sort(key=lambda item: item[0])
 
         def count_at(pos: int) -> int | None:
             """pos 이전에 마지막으로 선언된 참가 인원수를 반환. 없으면 None."""
@@ -430,8 +486,11 @@ class TweetParser:
                           g.get("deck") or "",
                           count_at(m.start()))
 
-        # ── Priority 0: 브래킷 완전 패턴 ──
+        # ── Priority 0 & 0.5: 브래킷 완전 패턴 + 신형식(순위+일반 플레이어+브래킷 덱) ──
+        # 두 형식이 한 트윗에 섞여 있어도 누락 없이 함께 수집한다.
         for m in self.BRACKET_FULL_PAT.finditer(text):
+            add(m)
+        for m in self.PLAIN_PLAYER_BRACKET_DECK_PAT.finditer(text):
             add(m)
 
         if results:

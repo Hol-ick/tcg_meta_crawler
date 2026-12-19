@@ -177,13 +177,22 @@ def load_csvs(paths: list[Path]) -> pd.DataFrame:
 
 # Keyword list → canonical game_type name.
 # Applied when the game_type column is empty/NaN.
+# Order matters: check Hololive OCG before generic Yu-Gi-Oh "ocg".
 _GAME_TYPE_MAP: list[tuple[list[str], str]] = [
-    (["유희왕", "ocg", "遊戯王", "yugiohtcg", "yugioh"],     "유희왕"),
-    (["원피스", "one piece", "onepiece"],                      "원피스"),
-    (["포켓몬", "pokemon", "포켓몬카드"],                      "포켓몬"),
-    (["드래곤볼", "dragon ball", "dragonball"],                "드래곤볼"),
+    (["홀로라이브", "hololiveocg"],                            "홀로라이브OCG"),
+    (["섀도우버스", "shadowverse"],                            "섀도우버스이볼브"),
+    (["건담카드", "건담 카드", "gundamcardgame", "gundam card"], "건담카드게임"),
+    (["울트라맨"],                                             "울트라맨카드게임"),
+    (["그랜드아카이브", "그랜드 아카이브", "grandarchive"],     "그랜드아카이브"),
+    (["코난카드", "코난 카드", "コナンカード"],                  "코난카드게임"),
+    (["리프트바운드", "riftbound"],                            "리프트바운드"),
+    (["니벨아레나", "nivelarena"],                             "니벨아레나"),
+    (["유희왕", "ocg", "遊戯王", "yugiohtcg", "yugioh"],       "유희왕"),
+    (["원피스", "one piece", "onepiece"],                      "원피스카드게임"),
+    (["포켓몬", "pokemon", "포켓몬카드"],                      "포켓몬카드게임"),
+    (["드래곤볼", "dragon ball", "dragonball"],                "드래곤볼카드게임"),
     (["뱅가드", "vanguard", "カードファイト"],                 "뱅가드"),
-    (["디지몬", "digimon"],                                    "디지몬"),
+    (["디지몬", "digimon"],                                    "디지몬카드게임"),
 ]
 
 
@@ -200,6 +209,14 @@ def _infer_game_type(row: pd.Series) -> str:
 
 # ── Deck name resolver ────────────────────────────────────────────────────────
 
+_EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\uFE0F\u200D]")
+
+
+def _clean_deck_label(val: str) -> str:
+    cleaned = _EMOJI_RE.sub("", val or "")
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def _resolve_deck(row: pd.Series) -> str:
     """
     Return the best available deck label:
@@ -208,12 +225,43 @@ def _resolve_deck(row: pd.Series) -> str:
       3. ""                    (no usable name → row will be dropped)
     """
     n = str(row.get("deck_name_normalized", "")).strip()
-    if n and n != "nan":
-        return n
+    if n and n.lower() != "nan":
+        cleaned_n = _clean_deck_label(n)
+        if cleaned_n:
+            return cleaned_n
     r = str(row.get("deck_name_raw", "")).strip()
-    if r and r != "nan":
-        return r
+    if r and r.lower() != "nan":
+        return _clean_deck_label(r)
     return ""
+
+
+def _canonicalize_deck_variants(df: pd.DataFrame) -> pd.Series:
+    """
+    Within each game_type, unify deck labels that differ only by whitespace
+    or ASCII letter casing (e.g. '녹자 루피' vs '녹자루피') into the most
+    frequent spelling (tie-break: spaced form first, then alphabetical).
+    """
+    unified = df["deck"].copy()
+    for _, grp in df.groupby("game_type", sort=False):
+        counts = grp["deck"].value_counts()
+        buckets: dict[str, list[tuple[str, int]]] = {}
+        for label, cnt in counts.items():
+            key = re.sub(r"\s+", "", str(label)).lower()
+            if len(key) < 2:
+                continue
+            buckets.setdefault(key, []).append((str(label), int(cnt)))
+        remap: dict[str, str] = {}
+        for variants in buckets.values():
+            if len(variants) <= 1:
+                continue
+            # Highest count first; on tie prefer spaced label, then lexical order.
+            variants.sort(key=lambda item: (-item[1], " " not in item[0], item[0]))
+            winner = variants[0][0]
+            for label, _ in variants[1:]:
+                remap[label] = winner
+        if remap:
+            unified.loc[grp.index] = grp["deck"].replace(remap)
+    return unified
 
 
 # ── Preprocessing ─────────────────────────────────────────────────────────────
@@ -253,6 +301,8 @@ def preprocess(df: pd.DataFrame) -> pd.DataFrame:
     dropped = before - len(df)
     if dropped:
         logger.info("Dropped %d rows with no usable deck name.", dropped)
+    if not df.empty:
+        df["deck"] = _canonicalize_deck_variants(df)
     logger.info("Ready for analysis: %d rows.", len(df))
     return df
 
@@ -558,7 +608,7 @@ def draw_chart(
     ax_bar.xaxis.grid(True, linestyle="--", linewidth=0.5, alpha=0.6, color="#CCCCCC")
     ax_bar.set_axisbelow(True)
 
-    plt.tight_layout()
+    fig.subplots_adjust(top=0.84, wspace=0.28)
     fig.savefig(out_path, dpi=150, bbox_inches="tight", facecolor=fig.get_facecolor())
     plt.close(fig)
     logger.info("Chart  → %s", out_path)

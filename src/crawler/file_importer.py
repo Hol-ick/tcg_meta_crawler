@@ -15,6 +15,7 @@ import re
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import urlparse
 
 from src.crawler.playwright_crawler import TweetData
 
@@ -22,6 +23,35 @@ logger = logging.getLogger(__name__)
 
 _TEXT_FIELDS = ("text", "tweet_text", "rawText", "full_text")
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_RESERVED_X_PATHS = frozenset({
+    "i", "intent", "search", "hashtag", "home", "explore",
+    "notifications", "messages", "settings", "compose", "share", "tos", "privacy",
+})
+_HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,30}$")
+
+
+def _extract_handle_from_url(raw_url: Any, expected_tweet_id: str = "") -> str:
+    text = str(raw_url or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return ""
+    host = (parsed.hostname or "").lower()
+    if host not in ("x.com", "www.x.com", "twitter.com", "www.twitter.com"):
+        return ""
+    parts = [p for p in parsed.path.split("/") if p]
+    if len(parts) >= 3 and parts[1].lower() == "status":
+        status_id = parts[2].strip()
+        if not status_id.isdigit():
+            return ""
+        if expected_tweet_id and status_id != expected_tweet_id:
+            return ""
+        candidate = parts[0].strip().lstrip("@")
+        if candidate.lower() not in _RESERVED_X_PATHS and _HANDLE_RE.match(candidate):
+            return candidate
+    return ""
 
 
 def _parse_utc_datetime(raw: str) -> datetime | None:
@@ -132,6 +162,14 @@ def _normalize_record(
     )
     if not raw_account and user_map and raw.get("author_id") is not None:
         raw_account = user_map.get(str(raw["author_id"]))
+    if not raw_account:
+        for url_field in ("url", "sourceUrl"):
+            extracted = _extract_handle_from_url(
+                raw.get(url_field), expected_tweet_id=tweet_id
+            )
+            if extracted:
+                raw_account = extracted
+                break
 
     account = str(raw_account or "").strip().lstrip("@")
     has_explicit_account = bool(account)
