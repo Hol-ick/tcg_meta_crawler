@@ -187,6 +187,140 @@ class RatingProcessorTests(unittest.TestCase):
         good = tp.parse("『성수 카드공방』 #원피스카드게임 입상\n🏆 리미티드 배틀 [6인] ▶ 【뻘탱】 님의 《적녹 클리크》")
         self.assertEqual(good.results[0].participant_count, 6)
 
+    def test_header_mini_and_single_trophy_regular_winner(self):
+        header_mini_text = (
+            "『카드킹덤 마린포드』\n"
+            "2026. 11. 15 (일) #유희왕 일본판 미니대회 입상덱\n\n"
+            "🏆 1부 대회 입상\n"
+            "▶ 【공백】 님의 《빛둠 섀도르》"
+        )
+        single_regular_text = (
+            "『성수 카드공방』\n"
+            "2026. 12. 18 (금) #원피스카드게임 한글판 대회 입상덱\n\n"
+            "🏆 원피스 리미티드 배틀 [6인]\n"
+            "▶ 【뻘탱】 님의 《적녹 클리크》"
+        )
+        multi_prize_text = (
+            "『카드킹덤 마린포드』\n"
+            "2026. 3. 7 (토) #유희왕 대회 결과!\n\n"
+            "🏆 1부 대회 입상\n"
+            "▶ 【송주영】 님의 『K9VS』\n"
+            "▶ 【히가시야마】 님의 『K9크리스트론』"
+        )
+        df = pd.DataFrame([
+            {
+                "game_type": "유희왕",
+                "tweet_id": "3001",
+                "shop_name": "마린포드",
+                "x_handle": "@Marineford_TCG",
+                "tweet_date": "2026-11-15",
+                "participant_count": "",
+                "ranking": "",
+                "player_name": "공백",
+                "deck_name_raw": "빛둠 섀도르",
+                "deck_name_normalized": "빛둠 섀도르",
+                "tweet_text": header_mini_text,
+            },
+            {
+                "game_type": "원피스카드게임",
+                "tweet_id": "3002",
+                "shop_name": "카드공방",
+                "x_handle": "@CardGombang_TCG",
+                "tweet_date": "2026-12-18",
+                "participant_count": "6",
+                "ranking": "",
+                "player_name": "뻘탱",
+                "deck_name_raw": "적녹 클리크",
+                "deck_name_normalized": "적녹 클리크",
+                "tweet_text": single_regular_text,
+            },
+            {
+                "game_type": "유희왕",
+                "tweet_id": "3003",
+                "shop_name": "마린포드",
+                "x_handle": "@Marineford_TCG",
+                "tweet_date": "2026-03-07",
+                "participant_count": "",
+                "ranking": "",
+                "player_name": "송주영",
+                "deck_name_raw": "K9VS",
+                "deck_name_normalized": "K9VS",
+                "tweet_text": multi_prize_text,
+            },
+            {
+                "game_type": "유희왕",
+                "tweet_id": "3003",
+                "shop_name": "마린포드",
+                "x_handle": "@Marineford_TCG",
+                "tweet_date": "2026-03-07",
+                "participant_count": "",
+                "ranking": "",
+                "player_name": "히가시야마",
+                "deck_name_raw": "K9크리스트론",
+                "deck_name_normalized": "K9크리스트론",
+                "tweet_text": multi_prize_text,
+            },
+        ])
+        res = process_winning_decks(df)
+        r3001 = res.all_entries[res.all_entries["tweet_id"] == "3001"].iloc[0]
+        self.assertFalse(r3001["has_winner"])
+        self.assertEqual(r3001["separation_reason"], "mini_tournament")
+
+        r3002 = res.all_entries[res.all_entries["tweet_id"] == "3002"].iloc[0]
+        self.assertTrue(r3002["has_winner"])
+        self.assertEqual(int(r3002["placement"]), 1)
+        self.assertEqual(r3002["separation_reason"], "regular_with_winner")
+
+        r3003 = res.all_entries[res.all_entries["tweet_id"] == "3003"]
+        self.assertEqual(len(r3003), 2)
+        self.assertTrue((~r3003["has_winner"]).all())
+        self.assertTrue((r3003["separation_reason"] == "no_winner_declared").all())
+
+        # Prize-only header (`입상`), multi-player source text, and mini preamble with generic '스토어'
+        edge_df = pd.DataFrame([
+            {
+                "game_type": "원피스카드게임",
+                "tweet_id": "3004",
+                "tweet_date": "2026-12-18",
+                "participant_count": "8",
+                "ranking": "",
+                "player_name": "뻘탱",
+                "deck_name_raw": "적녹 클리크",
+                "deck_name_normalized": "적녹 클리크",
+                "tweet_text": "2026.12.18 #원피스카드게임\n🏆 스탠다드 배틀 입상\n▶ 【뻘탱】 님의 《적녹 클리크》",
+            },
+            {
+                "game_type": "원피스카드게임",
+                "tweet_id": "3005",
+                "tweet_date": "2026-12-18",
+                "participant_count": "8",
+                "ranking": "",
+                "player_name": "뻘탱",
+                "deck_name_raw": "적녹 클리크",
+                "deck_name_normalized": "적녹 클리크",
+                "tweet_text": "2026.12.18 #원피스카드게임\n🏆 스탠다드 배틀\n▶ 【뻘탱】 님의 《적녹 클리크》\n▶ 【다른선수】 님의 《청황 나미》",
+            },
+            {
+                "game_type": "유희왕",
+                "tweet_id": "3006",
+                "tweet_date": "2026-11-15",
+                "participant_count": "8",
+                "ranking": "",
+                "player_name": "공백",
+                "deck_name_raw": "낙인",
+                "deck_name_normalized": "낙인",
+                "tweet_text": "2026.11.15 #유희왕 미니대회\n🏆 스토어 1부\n▶ 【공백】 님의 《낙인》",
+            },
+        ])
+        edge_res = process_winning_decks(edge_df)
+        self.assertEqual(len(edge_res.with_winner), 0)
+        e3004 = edge_res.all_entries[edge_res.all_entries["tweet_id"] == "3004"].iloc[0]
+        self.assertEqual(e3004["separation_reason"], "no_winner_declared")
+        e3005 = edge_res.all_entries[edge_res.all_entries["tweet_id"] == "3005"].iloc[0]
+        self.assertEqual(e3005["separation_reason"], "no_winner_declared")
+        e3006 = edge_res.all_entries[edge_res.all_entries["tweet_id"] == "3006"].iloc[0]
+        self.assertEqual(e3006["separation_reason"], "mini_tournament")
+
 
 if __name__ == "__main__":
     unittest.main()

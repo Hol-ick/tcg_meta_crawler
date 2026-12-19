@@ -51,6 +51,14 @@ _WINNER_WORD_RE = re.compile(
     re.IGNORECASE,
 )
 _NO_WINNER_NEG_RE = re.compile(r"우승\s*자?\s*없", re.IGNORECASE)
+_EXPLICIT_REGULAR_EVENT_RE = re.compile(
+    r"(?:쟁탈전|스[탠텐]다드\s*배틀|리미티드\s*배틀|플래그[십쉽]|프리미어|챔피언|발매\s*기념|\bCS\b|공인\s*대회|공인샵\s*토너먼트|에볼루션\s*컵|갤럭시\s*컵|뉴타입|먼슬리)",
+    re.IGNORECASE,
+)
+_GENERIC_PRIZE_ONLY_RE = re.compile(
+    r"(?:입상|전승|3승|추첨)",
+    re.IGNORECASE,
+)
 _EVENT_LINE_RE = re.compile(
     r"(?:대회|미니|cs|컵|배틀|토너먼트|쟁탈전|플래그십|발매기념|전승자|교류회|먼슬리|챌린지|챔피언)",
     re.IGNORECASE,
@@ -506,13 +514,46 @@ def process_winning_decks(
             game_type = extract_game_type(tweet_text) or "Unknown"
 
         event_name = detect_event_name(sec_header, sec_text, tweet_text, game_type)
-        is_mini = bool(_MINI_EVENT_RE.search(sec_header) or _MINI_EVENT_RE.search(event_name) or _MINI_EVENT_RE.search(sec_text))
+        # Only inspect tweet preamble BEFORE the first section break (🏆 / N부) so section 1 mini doesn't bleed into section 2
+        preamble_lines: list[str] = []
+        for raw_ln in tweet_text.splitlines():
+            stripped = raw_ln.strip()
+            if not stripped:
+                continue
+            if "🏆" in stripped or re.match(r"^[■▶▶️]*\s*\d+\s*부\b", stripped):
+                break
+            preamble_lines.append(stripped)
+            if len(preamble_lines) >= 3:
+                break
+        tweet_preamble = "\n".join(preamble_lines)
+        header_is_mini = bool(_MINI_EVENT_RE.search(tweet_preamble)) and not bool(
+            _EXPLICIT_REGULAR_EVENT_RE.search(sec_header) or _EXPLICIT_REGULAR_EVENT_RE.search(event_name)
+        )
+        is_mini = bool(
+            _MINI_EVENT_RE.search(sec_header)
+            or _MINI_EVENT_RE.search(event_name)
+            or _MINI_EVENT_RE.search(sec_text)
+            or header_is_mini
+        )
 
         raw_placement = parse_placement(raw_ranking)
         line_clean = _strip_player_for_winner_check(matched_line, player_name)
         sec_clean = _strip_player_for_winner_check(sec_text, player_name)
         line_has_winner = bool(_WINNER_WORD_RE.search(line_clean)) and not bool(_NO_WINNER_NEG_RE.search(line_clean))
         sec_has_winner = bool(_WINNER_WORD_RE.search(sec_clean)) and not bool(_NO_WINNER_NEG_RE.search(sec_clean))
+        sec_bracket_players = re.findall(r"【[^】]{1,25}】", sec_text)
+        sec_nim_mentions = re.findall(r"님의", sec_text)
+        sec_is_single_player_in_source = len(sec_bracket_players) == 1 and len(sec_nim_mentions) <= 1
+        trophy_regular_candidate = (
+            not is_mini
+            and "🏆" in sec_header
+            and sec_is_single_player_in_source
+            and not bool(_NO_WINNER_NEG_RE.search(sec_clean))
+            and not bool(_GENERIC_PRIZE_ONLY_RE.search(sec_header))
+            and not bool(_GENERIC_PRIZE_ONLY_RE.search(event_name))
+            and bool(_EXPLICIT_REGULAR_EVENT_RE.search(sec_header) or _EXPLICIT_REGULAR_EVENT_RE.search(event_name))
+            and bool(re.search(r"【[^】]+】\s*님의\s*[《「『【]", matched_line or sec_text))
+        )
 
         sec_group_key = f"{tid_s or tweet_date}::sec{sec_idx}"
         candidates.append({
@@ -529,6 +570,7 @@ def process_winning_decks(
             "raw_placement": raw_placement,
             "line_has_winner": line_has_winner,
             "sec_has_winner": sec_has_winner,
+            "trophy_regular_candidate": trophy_regular_candidate,
             "sec_group_key": sec_group_key,
             "sec_idx": sec_idx,
         })
@@ -536,12 +578,19 @@ def process_winning_decks(
     # Pass 2: precompute per-section row counts and per-section winner presence (O(N), no cross-section bleed)
     section_row_counts: dict[str, int] = {}
     section_regular_has_winner: dict[str, bool] = {}
+    section_trophy_candidates: dict[str, bool] = {}
     for c in candidates:
         sk = c["sec_group_key"]
         section_row_counts[sk] = section_row_counts.get(sk, 0) + 1
         if not c["is_mini"]:
             if c["raw_placement"] == 1 or c["line_has_winner"] or c["sec_has_winner"]:
                 section_regular_has_winner[sk] = True
+            if c["trophy_regular_candidate"]:
+                section_trophy_candidates[sk] = True
+
+    for sk, is_trophy in section_trophy_candidates.items():
+        if is_trophy and section_row_counts.get(sk, 0) == 1:
+            section_regular_has_winner[sk] = True
 
     processed_rows: list[dict] = []
     for c in candidates:
@@ -560,7 +609,11 @@ def process_winning_decks(
             separation_reason = "regular_with_winner"
             if raw_placement is not None:
                 effective_placement = raw_placement
-            elif c["line_has_winner"] or (c["sec_has_winner"] and section_row_counts[sk] == 1):
+            elif (
+                c["line_has_winner"]
+                or (c["sec_has_winner"] and section_row_counts[sk] == 1)
+                or (c["trophy_regular_candidate"] and section_row_counts[sk] == 1)
+            ):
                 effective_placement = 1
             else:
                 effective_placement = 8
