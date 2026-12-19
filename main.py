@@ -34,6 +34,8 @@ PROJECT_ROOT = Path(__file__).parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.crawler.playwright_crawler import PlaywrightCrawler, TweetData, SESSION_FILE
+from src.crawler.file_importer import load_tweets_from_files
+from src.crawler.x_api_crawler import XApiCrawler
 from src.parser.llm_parser import LLMParser
 from src.parser.tweet_parser import TweetParser, extract_game_type
 from src.parser.normalizer import DeckNormalizer
@@ -308,27 +310,30 @@ def _do_login() -> None:
       and the session must be settled (home page loaded) before saving.
     """
     error_holder: list[Exception] = []
+    login_ok: list[bool] = [False]
 
     def _run() -> None:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
             crawler = PlaywrightCrawler(headless=False)
-            loop.run_until_complete(crawler.login_and_save_session())
+            login_ok[0] = bool(loop.run_until_complete(crawler.login_and_save_session()))
         except Exception as e:
             error_holder.append(e)
         finally:
             loop.close()
 
+    had_existing_session = SESSION_FILE.exists()
     print()
     print("=" * 60)
     print("  LOGIN MODE")
-    print("  A browser window will open at x.com/i/flow/login.")
-    print("  Complete the login, then return here and press Enter.")
+    print("  A Chrome window will open at x.com/i/flow/login.")
+    print("  Complete login (email/username login recommended).")
+    print("  The window will close and save automatically once /home loads.")
     print()
-    if SESSION_FILE.exists():
+    if had_existing_session:
         print(f"  NOTE: Existing session at {SESSION_FILE}")
-        print("        will be overwritten.")
+        print("        will be replaced ONLY if login succeeds.")
     print("=" * 60)
     print()
 
@@ -341,13 +346,17 @@ def _do_login() -> None:
         sys.exit(1)
 
     print()
-    if SESSION_FILE.exists():
-        print(f"  [OK] Session saved to {SESSION_FILE}")
+    if login_ok[0] and SESSION_FILE.exists():
+        print(f"  [OK] Session verified and saved to {SESSION_FILE}")
         print("  Run 'python main.py' (without --login) to start crawling.")
     else:
-        print("  [WARN] Session file not created. Login may not have completed.")
-        print("  Run --login again and make sure to finish the login before")
-        print("  pressing Enter.")
+        if had_existing_session:
+            print("  [WARN] Login was not completed. Existing session was preserved.")
+        else:
+            print("  [WARN] Login was not completed. No session file was created.")
+        print("  Run --login again and sign in with email/username or phone.")
+        print()
+        sys.exit(1)
     print()
 
 
@@ -495,6 +504,8 @@ def main():
             "Examples:\n"
             "  python main.py\n"
             "  python main.py --handle Marineford_TCG --max-tweets 30\n"
+            "  python main.py --from-file archive/tweets.jsonl --out-dir output\n"
+            "  python main.py --use-x-api --handle Marineford_TCG --days 7\n"
             "  python main.py --no-llm --no-headless\n"
             "  python main.py --all-tweets --out-dir data/raw\n"
         ),
@@ -578,6 +589,29 @@ def main():
         ),
     )
     ap.add_argument(
+        "--from-file",
+        action="append",
+        dest="from_files",
+        metavar="PATH",
+        help=(
+            "Import tweets from local JSONL/JSON/CSV archive file(s) instead of "
+            "launching Playwright. Repeat --from-file to merge multiple archives."
+        ),
+    )
+    ap.add_argument(
+        "--include-retweets",
+        action="store_true",
+        help="Include retweets when using --from-file (excluded by default).",
+    )
+    ap.add_argument(
+        "--use-x-api",
+        action="store_true",
+        help=(
+            "Collect tweets using official X API v2 instead of Playwright. "
+            "Requires X_BEARER_TOKEN (or TWITTER_BEARER_TOKEN) environment variable."
+        ),
+    )
+    ap.add_argument(
         "--chunk-days",
         type=int,
         default=7,
@@ -597,6 +631,10 @@ def main():
     if args.login:
         _do_login()
         sys.exit(0)
+
+    if args.from_files and args.use_x_api:
+        logger.error("--from-file and --use-x-api cannot be combined.")
+        sys.exit(2)
 
     # ── Resolve date range ──
     # Priority: --since/--until > --days > no filter.
@@ -652,12 +690,14 @@ def main():
         shops = [{"name": args.handle, "x_handle": args.handle}]
     else:
         shops = load_shops()
-        if not shops:
+        if not shops and not args.from_files:
             logger.error("No active shops found in config/shops.yaml -- aborting.")
             sys.exit(1)
 
     handles = [s["x_handle"] for s in shops]
     shop_map = {s["x_handle"]: s["name"] for s in shops}
+    shop_map_lower = {k.lower(): v for k, v in shop_map.items()}
+    default_handle = handles[0] if handles else "Marineford_TCG"
 
     # ── Init parsers ──
     llm = LLMParser()
@@ -665,11 +705,21 @@ def main():
     normalizer = DeckNormalizer(str(PROJECT_ROOT / "config" / "deck_aliases.yaml"))
     use_llm = not args.no_llm
 
+    # ── Determine source mode ──
+    if args.from_files:
+        source_mode = f"OFFLINE FILE ({len(args.from_files)} file(s))"
+    elif args.use_x_api:
+        source_mode = "OFFICIAL X API v2 (Bearer Token)"
+    else:
+        source_mode = f"PLAYWRIGHT (headless={args.headless})"
+
     # ── Resolve chunk count for banner ──
     chunk_days = args.chunk_days
     n_chunks: int | None = None
     if (
-        chunk_days > 0
+        not args.from_files
+        and not args.use_x_api
+        and chunk_days > 0
         and since_date is not None
         and until_date is not None
         and (until_date - since_date).days >= chunk_days
@@ -681,54 +731,82 @@ def main():
     print()
     print("=" * 60)
     print("  Marineford Collector")
-    print(f"  Targets : {', '.join('@' + h for h in handles)}")
+    print(f"  Source  : {source_mode}")
+    if args.from_files:
+        print(f"  Filter  : @{args.handle}" if args.handle else "  Filter  : all handles in file(s)")
+    else:
+        print(f"  Targets : {', '.join('@' + h for h in handles)}")
     if use_llm and llm.is_available:
         print(f"  LLM     : ENABLED ({llm.model})")
     else:
         print("  LLM     : DISABLED (set OPENAI_API_KEY to enable)")
-    print(f"  Headless: {args.headless}")
     if since_date or until_date:
         since_s = since_date.isoformat() if since_date else "all time"
         until_s = until_date.isoformat() if until_date else "now"
         print(f"  Date    : {since_s} → {until_s}")
     if n_chunks is not None:
         print(f"  Chunks  : {n_chunks} × {chunk_days}-day window(s)")
-    elif since_date and until_date:
+    elif not args.from_files and not args.use_x_api and since_date and until_date:
         print(f"  Chunks  : disabled (range fits in a single query)")
     print(f"  Output  : {out_file}")
     print("=" * 60)
     print()
 
-    # ── Crawl ──
-    logger.info(
-        "Starting crawl (max_tweets=%d, headless=%s, since=%s, until=%s, chunk_days=%d)...",
-        args.max_tweets, args.headless, since_date, until_date, chunk_days,
-    )
+    # ── Collect tweets (offline file / official X API v2 / Playwright) ──
     try:
-        crawl_results = _crawl_in_thread(
-            handles, args.max_tweets, args.headless, since_date, until_date,
-            chunk_days,
-        )
+        if args.from_files:
+            crawl_results = load_tweets_from_files(
+                args.from_files,
+                handle_filter=args.handle,
+                default_handle="unknown",
+                since_date=since_date,
+                until_date=until_date,
+                include_retweets=args.include_retweets,
+            )
+        elif args.use_x_api:
+            logger.info(
+                "Starting official X API v2 collection (max_tweets=%d, since=%s, until=%s)...",
+                args.max_tweets, since_date, until_date,
+            )
+            api_crawler = XApiCrawler(
+                since_date=since_date,
+                until_date=until_date,
+            )
+            crawl_results = api_crawler.crawl_multiple(handles, args.max_tweets)
+        else:
+            logger.info(
+                "Starting crawl (max_tweets=%d, headless=%s, since=%s, until=%s, chunk_days=%d)...",
+                args.max_tweets, args.headless, since_date, until_date, chunk_days,
+            )
+            crawl_results = _crawl_in_thread(
+                handles, args.max_tweets, args.headless, since_date, until_date,
+                chunk_days,
+            )
     except Exception as e:
-        logger.error("Crawl failed: %s", e)
+        logger.error("Collection failed: %s", e)
         sys.exit(1)
 
     total_tweets = sum(len(v) for v in crawl_results.values())
+    account_count = len(crawl_results)
     logger.info(
-        "Crawl complete: %d tweet(s) collected across %d account(s).",
-        total_tweets, len(handles),
+        "Collection complete: %d tweet(s) collected across %d account(s).",
+        total_tweets, account_count,
     )
 
     if total_tweets == 0:
         print()
         print("[WARN] No tweets collected.")
-        print("  Possible causes:")
-        print("  1. X is showing a login wall -- session may be expired")
-        print("  2. Bot detection triggered -- wait and retry later")
-        print("  3. The account handle may have changed")
-        print()
-        print("  Tip: run with --no-headless to inspect the browser.")
-        print(f"  Tip: delete data/browser_session.json to start a fresh session.")
+        if args.from_files:
+            print("  Check the input file format, --handle filter, or date range.")
+        elif args.use_x_api:
+            print("  No tweets matched the handle/date range via X API v2.")
+        else:
+            print("  Possible causes:")
+            print("  1. X is showing a login wall -- session may be expired")
+            print("  2. Bot detection triggered -- wait and retry later")
+            print("  3. The account handle may have changed")
+            print()
+            print("  Tip: use --from-file <archive.jsonl> or --use-x-api as alternatives.")
         sys.exit(0)
 
     # ── Parse + write CSV ──
@@ -747,7 +825,7 @@ def main():
             writer.writeheader()
 
         for handle, tweets in crawl_results.items():
-            shop_name = shop_map.get(handle, handle)
+            shop_name = shop_map.get(handle) or shop_map_lower.get(handle.lower(), handle)
             logger.info(
                 "Processing @%s: %d tweet(s) (shop=%s)",
                 handle, len(tweets), shop_name,
@@ -783,7 +861,7 @@ def main():
     print()
     print("=" * 60)
     print("  Summary")
-    print(f"  Accounts crawled  : {len(handles)}")
+    print(f"  Accounts processed: {account_count}")
     print(f"  Tweets collected  : {total_tweets}")
     print(f"  New (deduped)     : {grand_new}")
     print(f"  Tournament tweets : {grand_tournament}")

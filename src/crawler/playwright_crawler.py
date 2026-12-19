@@ -17,11 +17,15 @@ NOTE on "集中 scan" (single-account repeated scanning):
 """
 
 import asyncio
+import json
+import os
 import random
 import logging
+import secrets
+import time
 from pathlib import Path
 from datetime import datetime, date, timedelta
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 from dataclasses import dataclass, field
 from playwright.async_api import (
     async_playwright, Browser, BrowserContext, Page,
@@ -63,45 +67,102 @@ _BACKOFF_STEPS = [30, 60, 120]
 _MAX_SCROLL_ATTEMPTS = 400
 _EMPTY_SCROLL_LIMIT  = 3
 
-_USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/125.0.0.0 Safari/537.36"
+_LOGIN_POLL_INTERVAL = 1.0
+_AUTH_COOKIE_NAME = "auth_token"
+_PENDING_AUTH_PATH_FRAGMENTS = (
+    "/login",
+    "/i/flow",
+    "/i/jf/onboarding",
+    "/account/access",
+    "/account/login_challenge",
+)
+_EXTERNAL_AUTH_HOSTS = (
+    "accounts.google.com",
+    "appleid.apple.com",
 )
 
-# ──────────────────────────────────────────────
-#  Stealth JS — injected before each page load
-#  Removes automation signals that X uses for bot detection.
-# ──────────────────────────────────────────────
-_STEALTH_SCRIPT = """
-// 1. Remove webdriver flag (primary bot signal)
-Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
 
-// 2. Spoof language preferences
+def _build_headless_user_agent(browser_version: str) -> str:
+    """Build a Chrome User-Agent matching the actual browser major version."""
+    major = (browser_version or "").split(".", 1)[0].strip()
+    if not major.isdigit():
+        major = "131"
+    return (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        f"Chrome/{major}.0.0.0 Safari/537.36"
+    )
+
+
+def _has_auth_cookie(cookies: list[dict], *, x_only: bool = False) -> bool:
+    """Return True if a non-expired X/Twitter auth_token cookie valid for /home exists."""
+    allowed = ("x.com",) if x_only else ("x.com", "twitter.com")
+    now = time.time()
+    for c in cookies:
+        if c.get("name") != _AUTH_COOKIE_NAME:
+            continue
+        if not str(c.get("value") or "").strip():
+            continue
+        domain = str(c.get("domain") or "").lower().lstrip(".")
+        if domain not in allowed:
+            continue
+        path = str(c.get("path") or "/")
+        if path not in ("", "/"):
+            continue
+        expires = c.get("expires")
+        if isinstance(expires, (int, float)) and expires > 0 and expires <= now:
+            continue
+        return True
+    return False
+
+
+def _inspect_session_file(path: Path) -> str:
+    """Classify an existing storage_state file as missing/authenticated/unauthenticated/unreadable."""
+    if not path.exists():
+        return "missing"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("cookies"), list):
+            return "unreadable"
+        return "authenticated" if _has_auth_cookie(data["cookies"]) else "unauthenticated"
+    except Exception:
+        return "unreadable"
+
+
+def _is_x_host(host: str) -> bool:
+    return host in ("x.com", "www.x.com")
+
+
+def _is_x_home_url(url: str) -> bool:
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme.lower() != "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    if not _is_x_host(host):
+        return False
+    return parsed.path.rstrip("/") == "/home"
+
+
+def _is_auth_in_progress_url(url: str) -> bool:
+    parsed = urlparse((url or "").strip())
+    host = (parsed.hostname or "").lower()
+    path = (parsed.path or "").lower()
+    if not host:
+        return True
+    if any(host == h or host.endswith(f".{h}") for h in _EXTERNAL_AUTH_HOSTS):
+        return True
+    if host in ("x.com", "www.x.com", "twitter.com", "www.twitter.com"):
+        if any(frag in path for frag in _PENDING_AUTH_PATH_FRAGMENTS):
+            return True
+    return False
+
+
+# Minimal headless script: avoid fake navigator.plugins arrays that trigger X blocks.
+_HEADLESS_INIT_SCRIPT = """
+Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
 Object.defineProperty(navigator, 'languages', {
     get: () => ['ko-KR', 'ko', 'en-US', 'en'],
 });
-
-// 3. Restore plugins (headless Chrome has 0 — very suspicious)
-Object.defineProperty(navigator, 'plugins', {
-    get: () => [1, 2, 3, 4, 5],
-});
-
-// 4. Add chrome runtime (missing in headless)
-if (!window.chrome) {
-    window.chrome = { runtime: {} };
-}
-
-// 5. Fix permissions API (broken in headless)
-const _origPerms = window.navigator.permissions.query.bind(navigator.permissions);
-window.navigator.permissions.query = (params) =>
-    params.name === 'notifications'
-        ? Promise.resolve({ state: Notification.permission })
-        : _origPerms(params);
-
-// 6. Spoof hardware concurrency & memory (too-low values are suspicious)
-Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 8 });
-Object.defineProperty(navigator, 'deviceMemory',        { get: () => 8 });
 """
 
 
@@ -158,61 +219,150 @@ class PlaywrightCrawler:
     # ──────────────────────────────────────────────
     #  Browser lifecycle
     # ──────────────────────────────────────────────
-    async def _launch_browser(self):
+    async def _launch_browser(self, *, use_existing_session: bool = True):
         self._pw = await async_playwright().start()
-        self._browser = await self._pw.chromium.launch(
+        launch_kwargs = dict(
             headless=self.headless,
             args=[
                 "--disable-blink-features=AutomationControlled",
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
             ],
+            ignore_default_args=["--enable-automation"],
         )
+        try:
+            self._browser = await self._pw.chromium.launch(
+                channel="chrome", **launch_kwargs
+            )
+            logger.info("Using system Google Chrome (%s)", self._browser.version)
+        except Exception as exc:
+            logger.info(
+                "System Chrome channel unavailable (%s); falling back to bundled Chromium.",
+                exc,
+            )
+            self._browser = await self._pw.chromium.launch(**launch_kwargs)
 
         context_kwargs = dict(
             viewport={"width": 1280, "height": 900},
-            user_agent=_USER_AGENT,
             locale="ko-KR",
             timezone_id="Asia/Seoul",
         )
+        # Keep native UA in non-headless mode so UA and Sec-CH-UA stay 100% consistent.
+        # In headless mode, strip the HeadlessChrome token while matching browser.version.
+        if self.headless:
+            context_kwargs["user_agent"] = _build_headless_user_agent(
+                getattr(self._browser, "version", "")
+            )
 
-        # Load saved session if available
-        if SESSION_FILE.exists():
+        # Load saved session if available and requested
+        if use_existing_session and SESSION_FILE.exists():
             context_kwargs["storage_state"] = str(SESSION_FILE)
             logger.info("Loaded browser session from %s", SESSION_FILE)
         else:
-            logger.info("No saved session found — starting fresh.")
+            logger.info("Starting browser with fresh session state.")
 
         self._context = await self._browser.new_context(**context_kwargs)
         logger.info("Browser started (headless=%s)", self.headless)
 
-    async def _close_browser(self):
-        """Save session, then close context and browser."""
+    async def _close_browser(self, *, save_session: bool = True):
+        """Optionally save session, then safely close context, browser, and Playwright."""
         if self._context:
-            await self._save_session()
-            await self._context.close()
+            if save_session:
+                await self._save_session()
+            try:
+                await self._context.close()
+            except Exception as exc:
+                logger.warning("Context close warning: %s", exc)
+            finally:
+                self._context = None
         if self._browser:
-            await self._browser.close()
+            try:
+                await self._browser.close()
+            except Exception as exc:
+                logger.warning("Browser close warning: %s", exc)
+            finally:
+                self._browser = None
         if self._pw:
-            await self._pw.stop()
+            try:
+                await self._pw.stop()
+            except Exception as exc:
+                logger.warning("Playwright stop warning: %s", exc)
+            finally:
+                self._pw = None
         logger.info("Browser closed.")
 
-    async def _save_session(self):
-        """Persist cookies/localStorage for the next run."""
+    async def _context_has_auth(self, *, x_only: bool = False) -> bool:
+        if not self._context:
+            return False
+        urls = ["https://x.com"] if x_only else ["https://x.com", "https://twitter.com"]
+        cookies = await self._context.cookies(urls)
+        return _has_auth_cookie(cookies, x_only=x_only)
+
+    async def _save_session(self, *, require_auth: bool = False) -> bool:
+        """Atomically persist storage_state after verifying the written temp file."""
+        if not self._context:
+            return False
+        tmp_path: Path | None = None
         try:
             SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
-            await self._context.storage_state(path=str(SESSION_FILE))
+            tmp_path = SESSION_FILE.with_name(
+                f"{SESSION_FILE.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+            )
+            await self._context.storage_state(path=str(tmp_path))
+
+            # Verify the actual written temp file (not an earlier cookie snapshot)
+            # and re-check the live destination right before os.replace().
+            written_state = _inspect_session_file(tmp_path)
+            if written_state == "unreadable":
+                logger.warning("Session not saved: written temp state is unreadable.")
+                return False
+            if require_auth:
+                data = json.loads(tmp_path.read_text(encoding="utf-8"))
+                if not _has_auth_cookie(data.get("cookies", []), x_only=True):
+                    logger.warning(
+                        "Session not saved: valid x.com auth_token missing in storage_state."
+                    )
+                    return False
+            else:
+                existing_state = _inspect_session_file(SESSION_FILE)
+                if written_state != "authenticated" and existing_state in (
+                    "authenticated",
+                    "unreadable",
+                ):
+                    logger.warning(
+                        "Skipping session overwrite: current browser is unauthenticated "
+                        "while %s state is %s.",
+                        SESSION_FILE,
+                        existing_state,
+                    )
+                    return False
+
+            os.replace(tmp_path, SESSION_FILE)
+            tmp_path = None
             logger.info("Session saved to %s", SESSION_FILE)
+            return True
         except Exception as e:
             logger.warning("Could not save session: %s", e)
+            return False
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning(
+                        "Could not remove temporary session file %s: %s",
+                        tmp_path,
+                        exc,
+                    )
 
     # ──────────────────────────────────────────────
     #  Page management
     # ──────────────────────────────────────────────
-    async def _new_page(self) -> Page:
-        """Open a new tab in the shared context with stealth applied."""
+    async def _new_page(self, *, inject_init_script: bool = True) -> Page:
+        """Open a new tab in the shared context."""
         page = await self._context.new_page()
-        await page.add_init_script(_STEALTH_SCRIPT)
+        if inject_init_script and self.headless:
+            await page.add_init_script(_HEADLESS_INIT_SCRIPT)
         page.set_default_timeout(self.timeout)
         # Attach XHR 429 listener ONCE per page here.
         # _navigate_with_backoff reuses the same page across retries and,
@@ -845,65 +995,123 @@ class PlaywrightCrawler:
     # ──────────────────────────────────────────────
     #  Public API: manual login + session save
     # ──────────────────────────────────────────────
-    async def login_and_save_session(self) -> None:
+    async def login_and_save_session(self, timeout_seconds: int = 600) -> bool:
         """
-        Open a non-headless browser on the X login page, wait for the
-        user to authenticate manually, then persist the session to
-        SESSION_FILE.  No crawling is performed.
+        Open a clean non-headless Chrome window on the X login page, wait
+        automatically until an x.com auth_token cookie AND /home arrival are
+        confirmed (up to timeout_seconds), and atomically persist the verified
+        session to SESSION_FILE.
 
-        Design notes:
-          * headless is forced False -- the user must see the browser.
-          * asyncio.to_thread(input, ...) lets the event loop remain
-            alive while blocking on stdin, so Playwright can continue
-            processing background XHR / cookie responses during login.
-          * After Enter, we navigate to /home and wait 3 seconds so X
-            can finish setting all post-login auth cookies.  X only
-            completes certain cookie writes after a successful home
-            timeline load; saving before this step produces an
-            incomplete session that still shows "Top" (unordered) tweets.
-          * Session is saved by _close_browser() -> _save_session().
+        Returns True only when authentication is confirmed and saved.
+        On timeout, browser close, challenge/lock, or error, existing
+        SESSION_FILE is preserved.
         """
         self.headless = False  # enforce non-headless regardless of __init__
-        await self._launch_browser()
-        page = await self._new_page()
+        page: Page | None = None
+        saved = False
 
         try:
+            await self._launch_browser(use_existing_session=False)
+            page = await self._new_page(inject_init_script=False)
+
             logger.info("Opening X login page...")
             await page.goto(
                 "https://x.com/i/flow/login", wait_until="domcontentloaded"
             )
-
-            # Block on stdin without freezing the event loop.
-            # asyncio.to_thread() runs input() in a thread-pool thread.
-            await asyncio.to_thread(
-                input,
-                "\n  Complete login in the browser, then press Enter here: ",
+            logger.info(
+                "Waiting up to %d s for X login completion (x.com auth_token + /home)...",
+                timeout_seconds,
             )
 
-            # Navigate to home so X can finish writing all auth cookies.
-            logger.info("Navigating to home timeline to settle session cookies...")
-            try:
-                await page.goto("https://x.com/home", wait_until="domcontentloaded")
-                await asyncio.sleep(3)
-            except PwTimeout:
-                logger.warning("Timeout navigating home -- saving session anyway.")
+            deadline = time.monotonic() + max(1, timeout_seconds)
+            home_page: Page | None = None
 
-            # Sanity check: still on a login URL means login was not completed.
-            current = page.url.lower()
-            if "login" in current or "/i/flow" in current:
+            while time.monotonic() < deadline:
+                open_pages = [
+                    p for p in getattr(self._context, "pages", [page])
+                    if not p.is_closed()
+                ]
+                if not open_pages:
+                    logger.warning("All login browser tabs closed before authentication.")
+                    return False
+
+                has_auth = await self._context_has_auth(x_only=True)
+                if has_auth:
+                    # Wait until all OAuth popups / 2FA challenge tabs have finished.
+                    if any(_is_auth_in_progress_url(p.url) for p in open_pages):
+                        await asyncio.sleep(_LOGIN_POLL_INTERVAL)
+                        continue
+                    for p in open_pages:
+                        if _is_x_home_url(p.url):
+                            home_page = p
+                            break
+                    if home_page is not None:
+                        break
+                    # Only navigate an already-landed X tab (never interrupt external OAuth tabs).
+                    x_tab = next(
+                        (
+                            p for p in open_pages
+                            if _is_x_host((urlparse(p.url).hostname or "").lower())
+                        ),
+                        None,
+                    )
+                    if x_tab is not None:
+                        try:
+                            resp = await x_tab.goto(
+                                "https://x.com/home", wait_until="domcontentloaded"
+                            )
+                        except PwTimeout:
+                            logger.warning(
+                                "Timed out navigating to /home; authentication not confirmed."
+                            )
+                            return False
+                        status = getattr(resp, "status", 200) if resp is not None else 200
+                        if status < 400 and _is_x_home_url(x_tab.url):
+                            home_page = x_tab
+                            break
+
+                await asyncio.sleep(_LOGIN_POLL_INTERVAL)
+
+            if home_page is None:
                 logger.warning(
-                    "Still on login page (%s). "
-                    "Session may be incomplete -- run --login again.",
-                    page.url,
+                    "Timed out after %d s waiting for verified X /home login.",
+                    timeout_seconds,
                 )
-            else:
-                logger.info("Login confirmed. URL: %s", page.url)
+                return False
+
+            logger.info("X /home reached with auth_token; settling cookies...")
+            await asyncio.sleep(3)
+
+            open_after = [
+                p for p in getattr(self._context, "pages", [home_page])
+                if not p.is_closed()
+            ]
+            if (
+                home_page.is_closed()
+                or not _is_x_home_url(home_page.url)
+                or any(_is_auth_in_progress_url(p.url) for p in open_after)
+            ):
+                logger.warning(
+                    "Authentication state changed before session save (%s); session will not be saved.",
+                    getattr(home_page, "url", "closed"),
+                )
+                return False
+
+            saved = await self._save_session(require_auth=True)
+            if saved:
+                logger.info("Login confirmed and saved. URL: %s", home_page.url)
+            return saved
 
         except Exception as e:
             logger.error("Login flow error: %s", e)
+            return False
         finally:
-            await page.close()
-            await self._close_browser()  # calls _save_session() internally
+            if page is not None and not page.is_closed():
+                try:
+                    await page.close()
+                except Exception:
+                    pass
+            await self._close_browser(save_session=False)
 
     # ──────────────────────────────────────────────
     #  Public API: multiple accounts
