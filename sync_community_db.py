@@ -56,12 +56,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--only-with-winner",
         action="store_true",
-        help="Exclude no_winner/mini entries from DB staging (default stages them with publication_enabled=false)",
+        help="Exclude no_winner/mini entries entirely",
+    )
+    parser.add_argument(
+        "--stage-no-winner",
+        action="store_true",
+        help="Keep no_winner/mini entries unpublished (publication_enabled=false, placement=None); default publishes them into ratings",
+    )
+    parser.add_argument(
+        "--ensure-games",
+        action="store_true",
+        help="Register additional catalog TCGs (Vanguard, Hololive OCG, Shadowverse Evolve, Riftbound, Gundam, Ultraman, Grand Archive, Pokemon) in platform.games",
     )
     parser.add_argument(
         "--no-publish",
         action="store_true",
-        help="Keep even has_winner entries unpublished (publication_enabled=false)",
+        help="Keep ALL entries (both has_winner and no_winner) unpublished (publication_enabled=false)",
     )
     parser.add_argument(
         "--batch-id",
@@ -78,7 +88,9 @@ def main(argv: list[str] | None = None) -> int:
         store_slug=args.store_slug,
         apply=args.apply,
         publish_with_winner=not args.no_publish,
+        publish_no_winner=(not args.stage_no_winner) and (not args.no_publish),
         include_no_winner=not args.only_with_winner,
+        ensure_games=args.ensure_games,
         batch_id=args.batch_id,
     )
     print(json.dumps(receipt, ensure_ascii=False, indent=2))

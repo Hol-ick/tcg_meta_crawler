@@ -7,17 +7,20 @@ import hmac
 import unittest
 
 from src.integrations.community_db_sync import (
+    EXTRA_PLATFORM_GAMES,
     SupabasePlatformClient,
     audit_publication_invariants,
     audit_zero_real_name_leaks,
     build_player_identity_key,
     build_sync_plan,
     execute_community_sync,
+    generate_games_rollback_sql,
     generate_rollback_sql,
     group_rows_by_post_chunks,
     mask_korean_real_name,
     mask_names_in_text,
     normalize_media_url,
+    resolve_pending_new_games,
     uuid_for,
 )
 
@@ -150,7 +153,7 @@ class TestCommunityDbSync(unittest.TestCase):
                 "tweet_id": "999999",
                 "tweet_text": "existing post",
             },
-            # 4) Out-of-catalog game -> held
+            # 4) Unknown game -> held
             {
                 "tournament_category": "has_winner",
                 "has_winner": "True",
@@ -158,10 +161,10 @@ class TestCommunityDbSync(unittest.TestCase):
                 "separation_reason": "regular_with_winner",
                 "section_index": "1",
                 "tweet_date": "2026-11-20",
-                "game_type": "뱅가드",
+                "game_type": "Unknown",
                 "shop_name": "마린포드",
                 "x_handle": "@Marineford_TCG",
-                "event_name": "뱅가드 대회",
+                "event_name": "미상 대회",
                 "event_tier": "store",
                 "participant_count_raw": "8",
                 "participant_count_effective": "8",
@@ -170,7 +173,7 @@ class TestCommunityDbSync(unittest.TestCase):
                 "player_name": "뻘탱",
                 "deck_name": "에바",
                 "tweet_id": "2120000000000000001",
-                "tweet_text": "vanguard",
+                "tweet_text": "unknown",
             },
             # 5) Empty player name -> held
             {
@@ -205,6 +208,7 @@ class TestCommunityDbSync(unittest.TestCase):
             hmac_secret="unit-test-secret",
             batch="tcg-meta-sync-test",
             publish_with_winner=True,
+            publish_no_winner=False,
             include_no_winner=True,
             require_secret=True,
             archive_index={
@@ -434,7 +438,7 @@ class TestCommunityDbSync(unittest.TestCase):
         self.assertEqual(len(plan.deck_rows), 0)
         self.assertEqual(plan.summary["held_by_reason"]["contradictory-mini-or-winner"], 2)
 
-        # Direct invariant check catches tampered published mini row and non-ISO published_at
+        # Direct invariant check catches mini with wrong tier, non-winner with placement=1, and non-ISO published_at
         tampered = [{
             "slug": "mc-bad",
             "publication_enabled": True,
@@ -442,8 +446,9 @@ class TestCommunityDbSync(unittest.TestCase):
             "player_name": "쌀숭이",
             "occurred_on": "2026-11-27",
             "source": {
-                "has_winner": True,
-                "tournament_category": "has_winner",
+                "has_winner": False,
+                "legacy_mini_winner": False,
+                "tournament_category": "no_winner",
                 "is_mini_tournament": True,
                 "event_name": "미니대회",
                 "event_tier": "store",
@@ -452,9 +457,157 @@ class TestCommunityDbSync(unittest.TestCase):
             },
         }]
         inv_errors = audit_publication_invariants(tampered)
-        self.assertTrue(any("mini tournament" in e for e in inv_errors))
+        self.assertTrue(any("community" in e for e in inv_errors))
+        self.assertTrue(any("placement=8" in e for e in inv_errors))
         self.assertTrue(any("published_at" in e for e in inv_errors))
         self.assertTrue(any("archivedAt" in e for e in inv_errors))
+
+        # Also catch non-winner with placement=2, non-mini with legacy_mini_winner=True, and missing has_winner
+        extra_bad = [
+            {
+                "slug": "mc-bad2", "publication_enabled": True, "placement": 2,
+                "player_name": "쌀숭이", "occurred_on": "2026-11-27",
+                "source": {"has_winner": False, "legacy_mini_winner": False, "is_mini_tournament": False, "event_name": "정규", "event_tier": "store", "published_at": "2026-12-19T00:00:00Z", "archivedAt": "2026-12-19T00:00:00Z"},
+            },
+            {
+                "slug": "mc-bad3", "publication_enabled": True, "placement": 1,
+                "player_name": "쌀숭이", "occurred_on": "2026-11-27",
+                "source": {"has_winner": False, "legacy_mini_winner": True, "is_mini_tournament": False, "event_name": "정규", "event_tier": "store", "published_at": "2026-12-19T00:00:00Z", "archivedAt": "2026-12-19T00:00:00Z"},
+            },
+        ]
+        inv2 = audit_publication_invariants(extra_bad)
+        self.assertTrue(any("placement=8" in e for e in inv2))
+        self.assertTrue(any("invalid legacy_mini_winner" in e for e in inv2))
+
+    def test_publish_no_winner_includes_mini_ratings_legacy_mini_winner_and_extra_games(self) -> None:
+        all_games = {**GAMES_BY_NAME, **{g["name"]: g for g in EXTRA_PLATFORM_GAMES}}
+        rows = [
+            # 1) Regular no-winner mini tournament -> published with community tier + placement=8 (0.35x, wins=0)
+            {
+                "tournament_category": "no_winner", "has_winner": "False", "is_mini_tournament": "True",
+                "separation_reason": "mini_tournament", "section_index": "0",
+                "tweet_date": "2026-11-15", "game_type": "뱅가드", "shop_name": "마린포드",
+                "event_name": "뱅가드 미니대회", "event_tier": "community",
+                "participant_count_raw": "", "participant_count_effective": "8", "participant_count_estimated": "True",
+                "ranking_raw": "", "placement": "", "player_name": "쌀숭이", "deck_name": "에바",
+                "tweet_id": "2210000000000000001", "tweet_text": "뱅가드 미니대회",
+            },
+            # 2) Legacy mini tournament with explicit '우승' -> published with community tier + placement=1
+            {
+                "tournament_category": "no_winner", "has_winner": "False", "is_mini_tournament": "True",
+                "separation_reason": "mini_tournament", "section_index": "0",
+                "tweet_date": "2026-11-16", "game_type": "홀로라이브OCG", "shop_name": "마린포드",
+                "event_name": "홀로라이브 미니대회", "event_tier": "community",
+                "participant_count_raw": "6", "participant_count_effective": "6", "participant_count_estimated": "False",
+                "ranking_raw": "우승", "placement": "", "player_name": "뻘탱", "deck_name": "페코라",
+                "tweet_id": "2210000000000000002", "tweet_text": "홀로라이브 미니대회 우승",
+            },
+            # 3) Non-mini no_winner_declared -> published with store tier + placement=8 (0.35x, wins=0)
+            {
+                "tournament_category": "no_winner", "has_winner": "False", "is_mini_tournament": "False",
+                "separation_reason": "no_winner_declared", "section_index": "0",
+                "tweet_date": "2026-03-07", "game_type": "리프트바운드", "shop_name": "마린포드",
+                "event_name": "리프트바운드 매장 대회", "event_tier": "store",
+                "participant_count_raw": "10", "participant_count_effective": "10", "participant_count_estimated": "False",
+                "ranking_raw": "", "placement": "", "player_name": "말랑이", "deck_name": "아칼리",
+                "tweet_id": "2210000000000000003", "tweet_text": "리프트바운드 입상",
+            },
+        ]
+        plan = build_sync_plan(
+            rows,
+            store_id=STORE_ID,
+            store_slug="marineford",
+            games_by_name=all_games,
+            existing_decks=[],
+            hmac_secret="sec",
+            batch="b-mini-pub",
+            publish_with_winner=True,
+            publish_no_winner=True,
+            include_no_winner=True,
+            require_secret=True,
+        )
+        self.assertEqual(len(plan.deck_rows), 3)
+        self.assertEqual(audit_publication_invariants(plan.deck_rows), [])
+
+        r_vg = next(r for r in plan.deck_rows if r["source"]["game_name"] == "뱅가드")
+        self.assertTrue(r_vg["publication_enabled"])
+        self.assertEqual(r_vg["placement"], 8)
+        self.assertEqual(r_vg["source"]["event_tier"], "community")
+        self.assertEqual(r_vg["source"]["rank"], "미니대회 입상")
+        self.assertFalse(r_vg["source"]["legacy_mini_winner"])
+
+        r_hl = next(r for r in plan.deck_rows if r["source"]["game_name"] == "홀로라이브 OCG")
+        self.assertTrue(r_hl["publication_enabled"])
+        self.assertEqual(r_hl["placement"], 1)
+        self.assertEqual(r_hl["source"]["event_tier"], "community")
+        self.assertEqual(r_hl["source"]["rank"], "우승")
+        self.assertTrue(r_hl["source"]["legacy_mini_winner"])
+
+        r_rb = next(r for r in plan.deck_rows if r["source"]["game_name"] == "리프트바운드")
+        self.assertTrue(r_rb["publication_enabled"])
+        self.assertEqual(r_rb["placement"], 8)
+        self.assertEqual(r_rb["source"]["event_tier"], "store")
+        self.assertEqual(r_rb["source"]["rank"], "입상")
+
+        gsql = generate_games_rollback_sql(list(EXTRA_PLATFORM_GAMES))
+        self.assertIn("DELETE FROM platform.games", gsql)
+        self.assertIn("id = '10000000-0000-4000-8000-000000000006'::uuid AND slug = 'vanguard'", gsql)
+        self.assertIn("id = '10000000-0000-4000-8000-000000000013'::uuid AND slug = 'pokemon'", gsql)
+
+    def test_false_mini_winner_ranks_rejected_and_event_deck_names_masked(self) -> None:
+        all_games = {**GAMES_BY_NAME, **{g["name"]: g for g in EXTRA_PLATFORM_GAMES}}
+        false_ranks = ["우승자 없음", "준 우승", "공동 1위", "no winner", "11위"]
+        rows = [
+            {
+                "tournament_category": "no_winner", "has_winner": "False", "is_mini_tournament": "True",
+                "separation_reason": "mini_tournament", "section_index": str(i),
+                "tweet_date": "2026-11-15", "game_type": "유희왕", "shop_name": "마린포드",
+                "event_name": "김유민 님 미니대회", "event_tier": "community",
+                "participant_count_raw": "8", "participant_count_effective": "8", "participant_count_estimated": "False",
+                "ranking_raw": rk, "placement": "", "player_name": "김유민", "deck_name": "낙인",
+                "tweet_id": f"222000000000000000{i}", "tweet_text": f"미니대회 {rk}",
+            }
+            for i, rk in enumerate(false_ranks)
+        ]
+        plan = build_sync_plan(
+            rows, store_id=STORE_ID, store_slug="marineford", games_by_name=all_games,
+            existing_decks=[], hmac_secret="sec", batch="b-strict", publish_no_winner=True, require_secret=True,
+        )
+        self.assertEqual(len(plan.deck_rows), len(false_ranks))
+        for r in plan.deck_rows:
+            self.assertFalse(r["source"]["legacy_mini_winner"])
+            self.assertEqual(r["placement"], 8)
+            self.assertNotIn("김유민", r["source"]["event_name"])
+            self.assertIn("김*민", r["source"]["event_name"])
+        self.assertEqual(audit_zero_real_name_leaks(plan.deck_rows, plan.raw_names_by_slug), [])
+
+        # Audit catches unmasked real name inside event_name / title / deck_name
+        leaked_meta = [{
+            "slug": "mc-meta-leak",
+            "player_name": "김*민",
+            "deck_name": "김유민 덱",
+            "title": "김유민 덱",
+            "source": {"original_text": "ok", "summary": "ok", "event_name": "김유민 기념 대회", "leader_name": "김유민 덱"},
+        }]
+        v = audit_zero_real_name_leaks(leaked_meta, {"mc-meta-leak": "김유민"})
+        self.assertTrue(any("event_name" in msg for msg in v))
+        self.assertTrue(any("deck_name" in msg for msg in v))
+
+    def test_game_catalog_conflicts_blocked(self) -> None:
+        # UUID collision with another game
+        with self.assertRaises(RuntimeError) as ctx1:
+            resolve_pending_new_games(
+                [{"id": "10000000-0000-4000-8000-000000000006", "slug": "other-game", "name": "다른게임", "active": True}],
+                ensure_games=True,
+            )
+        self.assertIn("GAME_CATALOG_CONFLICT", str(ctx1.exception))
+        # Inactive existing game collision
+        with self.assertRaises(RuntimeError) as ctx2:
+            resolve_pending_new_games(
+                [{"id": "10000000-0000-4000-8000-000000000006", "slug": "vanguard", "name": "뱅가드", "active": False}],
+                ensure_games=True,
+            )
+        self.assertIn("GAME_CATALOG_CONFLICT", str(ctx2.exception))
 
     def test_post_atomic_chunking_and_held_first_row_drops_ambiguous_image(self) -> None:
         # Post-atomic chunking must never split two rows with same postId across chunk boundary
@@ -544,13 +697,13 @@ class TestCommunityDbSync(unittest.TestCase):
 
             # 2) Partial/dropped insert (0 returned for 1 planned) blocked
             with patch.object(SupabasePlatformClient, "fetch_all") as m_fetch, \
-                 patch.object(SupabasePlatformClient, "insert_ignore_duplicates") as m_ins:
+                 patch.object(SupabasePlatformClient, "_request") as m_req:
                 m_fetch.side_effect = [
                     [{"id": STORE_ID, "slug": "marineford", "name": "카드공방"}],
                     list(GAMES_BY_NAME.values()),
                     [],
                 ]
-                m_ins.return_value = ([], [{"chunk_index": 0, "planned": 1, "inserted": 0, "inserted_ids": []}])
+                m_req.return_value = ([], "")
                 with self.assertRaises(RuntimeError) as ctx2:
                     execute_community_sync(
                         csv_path=csv_p, archives_dir=td_path, env_path=env_p,

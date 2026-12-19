@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-# Canonical 5-game catalog mapping (matches live `platform.games`)
+# Canonical 13-game catalog mapping (matches `platform.games` + expanded TCG catalog)
 GAME_CATALOG_MAP: dict[str, str] = {
     "유희왕": "유희왕",
     "유희왕_게이트볼": "유희왕",
@@ -39,7 +39,34 @@ GAME_CATALOG_MAP: dict[str, str] = {
     "니벨아레나": "니벨아레나",
     "원피스카드게임": "원피스 카드게임",
     "디지몬카드게임": "디지몬 카드게임",
+    "뱅가드": "뱅가드",
+    "홀로라이브OCG": "홀로라이브 OCG",
+    "섀도우버스이볼브": "섀도우버스 이볼브",
+    "리프트바운드": "리프트바운드",
+    "건담카드게임": "건담 카드게임",
+    "울트라맨카드게임": "울트라맨 카드게임",
+    "그랜드아카이브": "그랜드 아카이브",
+    "포켓몬카드게임": "포켓몬 카드게임",
 }
+
+# Additional TCG games to register in `platform.games` when `--ensure-games` is enabled.
+# Slugs align with `TCG_Trade_Web` `CommunityHub.tsx` (`COMMUNITY_GAME_ORDER` / `localLogos`).
+EXTRA_PLATFORM_GAMES: tuple[dict[str, Any], ...] = (
+    {"id": "10000000-0000-4000-8000-000000000006", "slug": "vanguard", "name": "뱅가드", "short_name": "뱅가드", "sort_order": 60, "active": True},
+    {"id": "10000000-0000-4000-8000-000000000007", "slug": "hololive", "name": "홀로라이브 OCG", "short_name": "홀로라이브", "sort_order": 70, "active": True},
+    {"id": "10000000-0000-4000-8000-000000000008", "slug": "shadowverse", "name": "섀도우버스 이볼브", "short_name": "섀도우버스", "sort_order": 80, "active": True},
+    {"id": "10000000-0000-4000-8000-000000000009", "slug": "riftbound", "name": "리프트바운드", "short_name": "리프트바운드", "sort_order": 90, "active": True},
+    {"id": "10000000-0000-4000-8000-000000000010", "slug": "gundam", "name": "건담 카드게임", "short_name": "건담", "sort_order": 100, "active": True},
+    {"id": "10000000-0000-4000-8000-000000000011", "slug": "ultraman", "name": "울트라맨 카드게임", "short_name": "울트라맨", "sort_order": 110, "active": True},
+    {"id": "10000000-0000-4000-8000-000000000012", "slug": "grand-archive", "name": "그랜드 아카이브", "short_name": "그랜드아카이브", "sort_order": 120, "active": True},
+    {"id": "10000000-0000-4000-8000-000000000013", "slug": "pokemon", "name": "포켓몬 카드게임", "short_name": "포켓몬", "sort_order": 130, "active": True},
+)
+
+NO_WINNER_RATING_PLACEMENT = 8  # Maps to 0.35x multiplier in `community-rating-rules.ts` (wins=0, podiums=0)
+_EXPLICIT_MINI_WINNER_RANK_FULL_RE = re.compile(
+    r"^(?:\d+\s*부\s*)?(?:우승|1\s*(?:위|등)|1st|winner|champion)$",
+    re.IGNORECASE,
+)
 
 VALID_EVENT_TIERS = frozenset({"community", "store", "premier", "championship"})
 DEFAULT_ESTIMATED_PARTICIPANTS = 8
@@ -213,22 +240,33 @@ def audit_zero_real_name_leaks(
         src = row.get("source") or {}
         orig_text = str(src.get("original_text") or "")
         summary = str(src.get("summary") or "")
+        event_name_val = str(src.get("event_name") or "")
+        deck_name_val = str(row.get("deck_name") or "")
+        title_val = str(row.get("title") or "")
+        leader_name_val = str(src.get("leader_name") or "")
         if raw_has_suspected:
-            if raw_name and raw_name in orig_text:
-                violations.append(f"{slug}: raw real name present in source.original_text")
-            if raw_compact and raw_compact in re.sub(r"\s+", "", orig_text):
-                violations.append(f"{slug}: compact raw real name present in source.original_text")
-            if raw_name and raw_name in summary:
-                violations.append(f"{slug}: raw real name present in source.summary")
+            for field_label, field_val in (
+                ("source.original_text", orig_text),
+                ("source.summary", summary),
+                ("source.event_name", event_name_val),
+                ("deck_name", deck_name_val),
+                ("title", title_val),
+                ("source.leader_name", leader_name_val),
+            ):
+                if raw_name and raw_name in field_val:
+                    violations.append(f"{slug}: raw real name present in {field_label}")
+                if raw_compact and raw_compact in re.sub(r"\s+", "", field_val):
+                    violations.append(f"{slug}: compact raw real name present in {field_label}")
 
-        for m in _BRACKET_NAME_RE.finditer(orig_text):
-            if _is_suspected_korean_real_name_segment(m.group(2)):
-                violations.append(f"{slug}: unmasked bracket name in original_text")
-                break
-        for m in _NIM_NAME_RE.finditer(orig_text):
-            if _is_suspected_korean_real_name_segment(m.group(1)):
-                violations.append(f"{slug}: unmasked nim-name in original_text")
-                break
+        for field_label, field_val in (("original_text", orig_text), ("event_name", event_name_val), ("deck_name", deck_name_val), ("title", title_val)):
+            for m in _BRACKET_NAME_RE.finditer(field_val):
+                if _is_suspected_korean_real_name_segment(m.group(2)):
+                    violations.append(f"{slug}: unmasked bracket name in {field_label}")
+                    break
+            for m in _NIM_NAME_RE.finditer(field_val):
+                if _is_suspected_korean_real_name_segment(m.group(1)):
+                    violations.append(f"{slug}: unmasked nim-name in {field_label}")
+                    break
     return violations
 
 
@@ -253,16 +291,17 @@ def audit_publication_invariants(deck_rows: list[dict[str, Any]]) -> list[str]:
         src = row.get("source") or {}
         pub = row.get("publication_enabled")
         ev_name = str(src.get("event_name") or "")
+        is_mini = src.get("is_mini_tournament") is True or bool(_MINI_EVENT_INVARIANT_RE.search(ev_name))
         if not _is_valid_iso_timestamp(src.get("published_at")):
             violations.append(f"{slug}: source.published_at must be a valid ISO-8601 timestamp with timezone")
         if not _is_valid_iso_timestamp(src.get("archivedAt")):
             violations.append(f"{slug}: source.archivedAt must be a valid ISO-8601 timestamp with timezone")
         if pub is True:
-            if src.get("has_winner") is not True or src.get("tournament_category") != "has_winner":
-                violations.append(f"{slug}: published row missing has_winner=True")
-            if src.get("is_mini_tournament") is True or _MINI_EVENT_INVARIANT_RE.search(ev_name):
-                violations.append(f"{slug}: mini tournament MUST NOT be published")
             pl = row.get("placement")
+            has_winner_val = src.get("has_winner")
+            legacy_mini_win = src.get("legacy_mini_winner") is True
+            if not isinstance(has_winner_val, bool):
+                violations.append(f"{slug}: published row missing boolean source.has_winner")
             if not isinstance(pl, int) or pl < 1:
                 violations.append(f"{slug}: published row has invalid placement {pl!r}")
             if src.get("event_tier") not in VALID_EVENT_TIERS:
@@ -271,9 +310,15 @@ def audit_publication_invariants(deck_rows: list[dict[str, Any]]) -> list[str]:
                 violations.append(f"{slug}: published row has empty player_name")
             if not _DATE_RE.match(str(row.get("occurred_on") or "")):
                 violations.append(f"{slug}: published row has invalid occurred_on")
+            if is_mini and src.get("event_tier") != "community":
+                violations.append(f"{slug}: mini tournament must use 'community' tier, got {src.get('event_tier')!r}")
+            if legacy_mini_win and (not is_mini or has_winner_val is not False or pl != 1):
+                violations.append(f"{slug}: invalid legacy_mini_winner combination (is_mini={is_mini}, has_winner={has_winner_val}, placement={pl})")
+            if has_winner_val is False and not legacy_mini_win and pl != NO_WINNER_RATING_PLACEMENT:
+                violations.append(f"{slug}: non-winner published row must have placement={NO_WINNER_RATING_PLACEMENT}, got {pl!r}")
         else:
             if src.get("has_winner") is False and row.get("placement") is not None:
-                violations.append(f"{slug}: no_winner staged row must have placement=None")
+                violations.append(f"{slug}: unpublished no_winner staged row must have placement=None")
     return violations
 
 
@@ -454,6 +499,7 @@ def build_sync_plan(
     batch: str,
     timestamp_iso: str | None = None,
     publish_with_winner: bool = True,
+    publish_no_winner: bool = True,
     include_no_winner: bool = True,
     require_secret: bool = False,
     archive_index: dict[str, dict[str, Any]] | None = None,
@@ -588,6 +634,13 @@ def build_sync_plan(
             continue
 
         placement_int = parse_int_cell(r.get("placement"))
+        ranking_raw = unescape_spreadsheet_cell(r.get("ranking_raw"))
+        ranking_norm = clean_str(ranking_raw).strip("[]()【】·:-!")
+        legacy_mini_winner = (
+            not has_winner
+            and is_mini
+            and bool(_EXPLICIT_MINI_WINNER_RANK_FULL_RE.fullmatch(ranking_norm))
+        )
         if has_winner:
             if placement_int is None or placement_int < 1:
                 held_reasons["invalid-winner-placement"] += 1
@@ -600,6 +653,17 @@ def build_sync_plan(
             if event_tier not in VALID_EVENT_TIERS:
                 event_tier = "store"
             publication_enabled = bool(publish_with_winner)
+        elif publish_no_winner:
+            # Include mini / no-winner tournaments in ratings:
+            # - Legacy mini tournaments with explicit '우승' rank keep placement=1 under 'community' tier (20 pts).
+            # - Other mini / no-winner tournaments use placement=8 (0.35x multiplier, wins=0, podiums=0).
+            db_placement = 1 if legacy_mini_winner else NO_WINNER_RATING_PLACEMENT
+            if is_mini:
+                event_tier = "community"
+            else:
+                raw_tier = clean_str(r.get("event_tier"))
+                event_tier = raw_tier if raw_tier in VALID_EVENT_TIERS else "community"
+            publication_enabled = True
         else:
             db_placement = None
             event_tier = "community"
@@ -617,14 +681,21 @@ def build_sync_plan(
         masked_player = mask_korean_real_name(raw_player)
         identity_key = build_player_identity_key(raw_player, hmac_secret, require_secret=require_secret)
 
+        all_tweet_players = list(players_by_tid.get(tid, []))
+        if raw_player not in all_tweet_players:
+            all_tweet_players.append(raw_player)
         cleaned_event_name = event_name if (event_name and not _NOISE_EVENT_NAME_RE.search(event_name)) else ""
-        final_event_name = cleaned_event_name or f"{mapped_game_name} 매장 대회"
+        final_event_name = mask_names_in_text(cleaned_event_name or f"{mapped_game_name} 매장 대회", all_tweet_players)
+        masked_deck_name = mask_names_in_text(deck_name, all_tweet_players)
         section_index = parse_int_cell(r.get("section_index")) or 0
-        rank_label = format_rank_label(db_placement, has_winner=has_winner, is_mini=is_mini)
+        if legacy_mini_winner:
+            rank_label = "우승"
+        else:
+            rank_label = format_rank_label(db_placement, has_winner=has_winner, is_mini=is_mini)
 
         slug_actor = identity_key or masked_player
         slug_prefix = f"mc-{tid}" if tid else f"mc-d{occurred_on.replace('-', '')}"
-        slug_seed = f"{occurred_on}|{category}|{db_placement or 0}|{section_index}|{slug_actor}|{final_event_name}|{deck_name}"
+        slug_seed = f"{occurred_on}|{category}|{db_placement or 0}|{section_index}|{slug_actor}|{final_event_name}|{masked_deck_name}"
         slug = f"{slug_prefix}-{sha256_hex(slug_seed)[:12]}"
         if slug in seen_slugs:
             held_reasons["duplicate-slug"] += 1
@@ -642,9 +713,6 @@ def build_sync_plan(
         post_url = f"https://x.com/{handle}/status/{tid}" if tid else ""
         raw_tweet_text = str(r.get("tweet_text") or "")
         tweet_text = unescape_spreadsheet_cell(raw_tweet_text) if raw_tweet_text.startswith("'") else raw_tweet_text
-        all_tweet_players = list(players_by_tid.get(tid, []))
-        if raw_player not in all_tweet_players:
-            all_tweet_players.append(raw_player)
         masked_text = mask_names_in_text(tweet_text, all_tweet_players)
 
         media_urls: list[str] = list(arch.get("media_urls") or [])
@@ -658,11 +726,12 @@ def build_sync_plan(
                 leader_image_url = media_urls[orig_pos]
 
         cnt_label = f"{participant_count}명 (추정)" if est else f"{participant_count}명 참가"
-        summary_text = (
-            f"{cnt_label} · {rank_label}"
-            if has_winner
-            else f"{cnt_label} · {rank_label} (우승자 없음 분리)"
-        )
+        if has_winner or legacy_mini_winner:
+            summary_text = f"{cnt_label} · {rank_label}"
+        elif publication_enabled:
+            summary_text = f"{cnt_label} · {rank_label} (레이팅 포함)"
+        else:
+            summary_text = f"{cnt_label} · {rank_label} (우승자 없음 분리)"
 
         source_payload: dict[str, Any] = {
             "platform": "x",
@@ -685,12 +754,13 @@ def build_sync_plan(
             "participant_count": participant_count,
             "participant_count_estimated": est,
             "rank": rank_label,
-            "leader_name": deck_name,
+            "leader_name": masked_deck_name,
             "summary": summary_text,
             "published_at": archived_at_iso,
             "tournament_category": category,
             "has_winner": has_winner,
             "is_mini_tournament": is_mini,
+            "legacy_mini_winner": legacy_mini_winner,
             "separation_reason": separation_reason,
             "section_index": section_index,
         }
@@ -705,8 +775,8 @@ def build_sync_plan(
             "store_id": store_id,
             "game_ref_id": game["id"],
             "player_name": masked_player,
-            "deck_name": deck_name,
-            "title": deck_name,
+            "deck_name": masked_deck_name,
+            "title": masked_deck_name,
             "placement": db_placement,
             "occurred_on": occurred_on,
             "deck_list": [],
@@ -738,7 +808,10 @@ def build_sync_plan(
         "input_total": len(processed_rows),
         "existing_live_decks": len(existing_decks),
         "pending_total": len(deck_rows),
-        "pending_published_with_winner": by_published[True],
+        "pending_published_total": by_published[True],
+        "pending_published_with_winner": sum(1 for r in deck_rows if r["publication_enabled"] and r["source"]["has_winner"]),
+        "pending_published_no_winner": sum(1 for r in deck_rows if r["publication_enabled"] and not r["source"]["has_winner"]),
+        "pending_legacy_mini_winners": sum(1 for r in deck_rows if r["source"].get("legacy_mini_winner")),
         "pending_staged_no_winner": by_published[False],
         "pending_by_category": dict(by_category),
         "pending_by_separation_reason": dict(by_reason),
@@ -934,6 +1007,68 @@ def load_processed_csv(csv_path: Path) -> list[dict[str, Any]]:
         return list(csv.DictReader(f))
 
 
+def generate_games_rollback_sql(game_rows: list[dict[str, Any]]) -> str:
+    """Generate transactional rollback SQL strictly scoped by both (id, slug) for newly added `platform.games` rows."""
+    pairs: list[tuple[str, str]] = []
+    for g in game_rows:
+        uid = str(g.get("id") or "")
+        slug = str(g.get("slug") or "")
+        if not _UUID_RE.match(uid):
+            raise ValueError(f"Invalid game UUID for rollback SQL: {uid}")
+        if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug):
+            raise ValueError(f"Invalid game slug for rollback SQL: {slug}")
+        pairs.append((uid, slug))
+    lines = [
+        f"-- Rollback SQL for newly added platform.games rows ({len(pairs)})",
+        "BEGIN;",
+    ]
+    if not pairs:
+        lines.append("-- No new games added.")
+        lines.append("COMMIT;")
+        return "\n".join(lines) + "\n"
+    predicates = "\n  OR ".join(f"(id = '{uid}'::uuid AND slug = '{slug}')" for uid, slug in pairs)
+    lines.extend([
+        "DELETE FROM platform.games",
+        "WHERE " + predicates + ";",
+        "COMMIT;",
+    ])
+    return "\n".join(lines) + "\n"
+
+
+def resolve_pending_new_games(
+    existing_games: list[dict[str, Any]],
+    *,
+    ensure_games: bool,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Validate catalog compatibility and return `(effective_active_games, pending_new_games)`."""
+    by_id = {str(g.get("id") or ""): g for g in existing_games}
+    by_slug = {str(g.get("slug") or ""): g for g in existing_games}
+    by_name = {str(g.get("name") or ""): g for g in existing_games}
+
+    pending_new_games: list[dict[str, Any]] = []
+    if ensure_games:
+        for cand in EXTRA_PLATFORM_GAMES:
+            cid, cslug, cname = cand["id"], cand["slug"], cand["name"]
+            m_id = by_id.get(cid)
+            m_slug = by_slug.get(cslug)
+            m_name = by_name.get(cname)
+            if m_id and (m_id.get("slug") != cslug or m_id.get("name") != cname):
+                raise RuntimeError(f"GAME_CATALOG_CONFLICT: UUID {cid} already used by {m_id.get('slug')}/{m_id.get('name')}")
+            if m_slug and m_slug.get("name") != cname:
+                raise RuntimeError(f"GAME_CATALOG_CONFLICT: slug '{cslug}' already maps to '{m_slug.get('name')}' (expected '{cname}')")
+            if m_name and m_name.get("slug") != cslug:
+                raise RuntimeError(f"GAME_CATALOG_CONFLICT: name '{cname}' already maps to slug '{m_name.get('slug')}' (expected '{cslug}')")
+            existing_match = m_slug or m_name or m_id
+            if existing_match:
+                if existing_match.get("active") is False:
+                    raise RuntimeError(f"GAME_CATALOG_CONFLICT: game '{cname}' ({cslug}) exists but is inactive")
+                continue
+            pending_new_games.append(dict(cand))
+
+    effective_active = [g for g in existing_games if g.get("active") is not False] + pending_new_games
+    return effective_active, pending_new_games
+
+
 def execute_community_sync(
     *,
     csv_path: Path,
@@ -943,7 +1078,9 @@ def execute_community_sync(
     store_slug: str = "marineford",
     apply: bool = False,
     publish_with_winner: bool = True,
+    publish_no_winner: bool = True,
     include_no_winner: bool = True,
+    ensure_games: bool = False,
     batch_id: str | None = None,
 ) -> dict[str, Any]:
     """Run full dry-run or live apply sync with backup, zero-leak/invariant gates, rollback SQL, and readback verification."""
@@ -966,8 +1103,9 @@ def execute_community_sync(
         raise RuntimeError(f"Expected exactly 1 active store for slug '{store_slug}', found {len(stores)}")
     store = stores[0]
 
-    games = client.fetch_all("games", "active=eq.true&select=id,name")
-    games_by_name = {g["name"]: g for g in games}
+    games = client.fetch_all("games", "select=id,slug,name,short_name,sort_order,active&order=sort_order.asc")
+    effective_games, pending_new_games = resolve_pending_new_games(games, ensure_games=ensure_games)
+    games_by_name = {g["name"]: g for g in effective_games}
 
     existing_decks = client.fetch_all(
         "community_decks",
@@ -1002,6 +1140,7 @@ def execute_community_sync(
         batch=batch,
         timestamp_iso=now_iso,
         publish_with_winner=publish_with_winner,
+        publish_no_winner=publish_no_winner,
         include_no_winner=include_no_winner,
         require_secret=True,
         archive_index=archive_index,
@@ -1022,6 +1161,8 @@ def execute_community_sync(
     review_path = output_dir / f"{stamp}-review.json"
     rollback_planned_path = output_dir / f"{stamp}-rollback.sql"
     rollback_applied_path = output_dir / f"{stamp}-rollback-applied.sql"
+    rollback_games_path = output_dir / f"{stamp}-rollback-games.sql"
+    rollback_games_applied_path = output_dir / f"{stamp}-rollback-games-applied.sql"
     receipt_path = output_dir / f"{stamp}-receipt.json"
 
     _write_exclusive(
@@ -1039,11 +1180,14 @@ def execute_community_sync(
         ),
     )
     _write_exclusive(rollback_planned_path, generate_rollback_sql(store["id"], batch, plan.deck_rows))
+    if pending_new_games:
+        _write_exclusive(rollback_games_path, generate_games_rollback_sql(pending_new_games))
     _write_exclusive(
         plan_path,
         json.dumps(
             {
                 "mode": "apply" if apply else "dry-run",
+                "pending_new_games": pending_new_games,
                 "summary": plan.summary,
                 "leak_audit_violations": 0,
                 "invariant_violations": 0,
@@ -1074,6 +1218,12 @@ def execute_community_sync(
         "mode": "apply" if apply else "dry-run",
         "batch": batch,
         "store": {"id": store["id"], "slug": store["slug"], "name": store.get("name")},
+        "games": {
+            "before": len(games),
+            "pending_new": len(pending_new_games),
+            "inserted": 0,
+            "new_names": [g["name"] for g in pending_new_games],
+        },
         "summary": plan.summary,
         "leak_audit_violations": 0,
         "invariant_violations": 0,
@@ -1084,16 +1234,53 @@ def execute_community_sync(
             "plan": str(plan_path),
             "review": str(review_path),
             "rollback_sql": str(rollback_planned_path),
+            **({"rollback_games_sql": str(rollback_games_path)} if pending_new_games else {}),
             "receipt": str(receipt_path),
         },
     }
 
+    if apply and pending_new_games:
+        ins_games, _ = client.insert_ignore_duplicates("games", pending_new_games, on_conflict="slug", chunk_size=20)
+        _write_exclusive(rollback_games_applied_path, generate_games_rollback_sql(ins_games))
+        receipt["artifacts"]["rollback_games_applied_sql"] = str(rollback_games_applied_path)
+        receipt["games"]["inserted"] = len(ins_games)
+        planned_game_pairs = {(g["id"], g["slug"]) for g in pending_new_games}
+        inserted_game_pairs = {(g.get("id"), g.get("slug")) for g in ins_games}
+        if inserted_game_pairs != planned_game_pairs:
+            raise RuntimeError(
+                f"GAMES_INSERT_MISMATCH: planned {sorted(planned_game_pairs)}, inserted {sorted(inserted_game_pairs)}"
+            )
+        after_games = client.fetch_all("games", "active=eq.true&select=id,slug,name&order=sort_order.asc")
+        after_game_pairs = {(g.get("id"), g.get("slug")) for g in after_games}
+        if not planned_game_pairs.issubset(after_game_pairs):
+            raise RuntimeError("GAMES_READBACK_MISMATCH: newly inserted games not verified in active platform.games")
+        receipt["games"]["after_active"] = len(after_games)
+
     if apply and plan.deck_rows:
-        inserted_rows, chunk_log = client.insert_ignore_duplicates(
-            "community_decks", plan.deck_rows, on_conflict="slug", chunk_size=50
-        )
-        _write_exclusive(rollback_applied_path, generate_rollback_sql(store["id"], batch, inserted_rows))
-        receipt["artifacts"]["rollback_applied_sql"] = str(rollback_applied_path)
+        inserted_rows: list[dict[str, Any]] = []
+        chunk_log: list[dict[str, Any]] = []
+        chunks = group_rows_by_post_chunks(plan.deck_rows, chunk_size=50)
+        try:
+            for idx, chunk in enumerate(chunks):
+                res, _ = client._request(
+                    "community_decks",
+                    "on_conflict=slug",
+                    method="POST",
+                    rows=chunk,
+                )
+                if not isinstance(res, list):
+                    raise RuntimeError(f"Supabase POST community_decks chunk {idx} returned non-list response")
+                inserted_rows.extend(res)
+                chunk_log.append({
+                    "chunk_index": idx,
+                    "planned": len(chunk),
+                    "inserted": len(res),
+                    "inserted_ids": [r.get("id") for r in res],
+                })
+        finally:
+            if inserted_rows:
+                _write_exclusive(rollback_applied_path, generate_rollback_sql(store["id"], batch, inserted_rows))
+                receipt["artifacts"]["rollback_applied_sql"] = str(rollback_applied_path)
         receipt["chunks"] = len(chunk_log)
 
         ins_pub = sum(1 for r in inserted_rows if r.get("publication_enabled") is True)
