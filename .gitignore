@@ -29,4 +29,5 @@ dist/
 # Output
 output/
 analysis/
+processed/
 error_log.txt

@@ -279,6 +279,7 @@ class TweetParser:
         re.compile(r"(\d+)\s*명\s*참여"),
         re.compile(r"(\d+)\s*인\s*참가"),
         re.compile(r"참가\s*인원\s*[:\s]*(\d+)"),
+        re.compile(r"총\s*(\d+)\s*(?:명|인)(?:의\s*(?:유저|파일럿|플레이어|참가자)|\s*(?:참가|참여|과\s*함께|분들))"),
     ]
 
     DATE_PATTERNS = [
@@ -288,8 +289,11 @@ class TweetParser:
     ]
 
     # ── 부(部) 경계 참가 인원 선언 ────────────────────────────
-    # 예: (16인), (12명) -- 1부/2부 구분 헤더 줄에서 인원수 추출
-    SECTION_COUNT_PAT = re.compile(r"\(\s*(\d+)\s*(?:인|명)\s*\)", re.UNICODE)
+    # 예: (16인), (12명), [6인], [8명] -- 짝이 맞는 소괄호/대괄호만 허용
+    SECTION_COUNT_PAT = re.compile(
+        r"(?:\(\s*(\d+)\s*(?:인|명)\s*\)|\[\s*(\d+)\s*(?:인|명)\s*\])",
+        re.UNICODE,
+    )
 
     # ── Priority 0: 브래킷 완전 패턴 ──────────────────────────
     # 【player】《deck》 / 【player】『deck』 / 《player》「deck」
@@ -460,7 +464,7 @@ class TweetParser:
         # ── 2-패스: 부(部) 경계 및 '참가 인원: N명' 오프셋 → 참가 인원수 목록 ──
         # 결과보다 앞에 선언된 인원수만 정방향으로 배정한다(뒤에 나온 타 대회 인원 역배정 금지).
         boundaries: list[tuple[int, int]] = [
-            (m.start(), int(m.group(1)))
+            (m.start(), int(m.group(1) or m.group(2)))
             for m in self.SECTION_COUNT_PAT.finditer(text)
         ]
         for pat in self.PARTICIPANT_PATTERNS:
